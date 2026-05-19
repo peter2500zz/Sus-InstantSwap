@@ -2,6 +2,7 @@ package com.susinstantswap.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
+import com.susinstantswap.mixin.client.AbstractContainerScreenAccessor;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -11,12 +12,14 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.HashedStack;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvents;
-import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
@@ -86,7 +89,8 @@ public class InstantSwapClient {
                     hoveredSlotField = f;
                     LOGGER.info("[SusInstantSwap] 悬停槽位: {} (精确匹配)", name);
                     break;
-                } catch (NoSuchFieldException ignored) {}
+                } catch (NoSuchFieldException ignored) {
+                }
             }
             // 策略2：遍历所有 Slot 类型字段，优先非 private（AbstractContainerScreen 中仅 hoveredSlot 是 protected）
             if (hoveredSlotField == null) {
@@ -140,11 +144,18 @@ public class InstantSwapClient {
 
         if (!down && openedByUs) {
             LOGGER.info("[SusInstantSwap] 按键释放，执行交换");
-            if (creative) {
-                performCreativeSwap(mc);
-            } else {
-                performSurvivalSwap(mc);
+
+            Slot hoveredSlot = getHoveredSlotPlus(mc);
+            if (hoveredSlot != null) {
+                LOGGER.info("[SusInstantSwap] 准星选中了 {}", hoveredSlot.getItem().getDisplayName().getString());
+
+                if (creative) {
+                    performCreativeSwap(mc);
+                } else {
+                    swapInventory(mc, hoveredSlot);
+                }
             }
+
             mc.player.closeContainer();
             openedByUs = false;
         }
@@ -161,54 +172,56 @@ public class InstantSwapClient {
         return new InventoryScreen(mc.player);
     }
 
-    // ── 生存模式交换 ──
 
-    private static void performSurvivalSwap(Minecraft mc) {
+    private static Slot getHoveredSlotPlus(Minecraft mc) {
         Screen screen = mc.screen;
-        if (!(screen instanceof InventoryScreen)) {
-            LOGGER.warn("[SusInstantSwap] 生存交换失败: screen={}", screen);
+        if (screen == null) return null;
+
+        return ((AbstractContainerScreenAccessor) screen).susinstantswap$getHoveredSlot();
+    }
+
+    // ── 物品栏交换 ──
+
+    private static void swapInventory(Minecraft mc, Slot hoveredSlot) {
+        Player player = mc.player;
+        if (player == null) return;
+
+        ClientPacketListener conn = mc.getConnection();
+        if (conn == null) return;
+
+        int selectedSlotIndex = player.getInventory().getSelectedSlot();
+        int hoveredSlotIndex = hoveredSlot.index;
+
+        if (hoveredSlotIndex == selectedSlotIndex) {
+            LOGGER.warn("[SusInstantSwap] 物品栏交换失败: 目标=当前手持");
             return;
         }
 
-        Slot hovered = getHoveredSlot(screen);
-        if (hovered == null || !hovered.hasItem()) {
-            LOGGER.warn("[SusInstantSwap] 生存交换失败: 无悬停物品");
-            return;
-        }
+        InventoryMenu inventory = mc.player.inventoryMenu;
 
-        short slotIndex = (short) hovered.index;
-        if (slotIndex < 9 || slotIndex > 44) {
-            LOGGER.warn("[SusInstantSwap] 生存交换失败: slotIndex={}", slotIndex);
-            return;
-        }
-
-        byte hotbar = (byte) mc.player.getInventory().getSelectedSlot();
-        if (slotIndex == hotbar + 36) {
-            LOGGER.warn("[SusInstantSwap] 生存交换失败: 目标=当前手持");
-            return;
-        }
-
-        int containerId = mc.player.inventoryMenu.containerId;
-        int stateId = mc.player.inventoryMenu.getStateId();
-        Int2ObjectOpenHashMap<HashedStack> changedSlots = new Int2ObjectOpenHashMap<>();
         ServerboundContainerClickPacket packet = new ServerboundContainerClickPacket(
-                containerId, stateId, slotIndex, hotbar,
-                ContainerInput.SWAP, changedSlots, HashedStack.EMPTY);
+                inventory.containerId,
+                inventory.getStateId(),
+                (short) hoveredSlotIndex,
+                (byte) selectedSlotIndex,
+                ContainerInput.SWAP,
+                new Int2ObjectOpenHashMap<>(),
+                HashedStack.EMPTY
+        );
 
-        if (mc.getConnection() != null) {
-            mc.getConnection().send(packet);
-            mc.player.playSound(SoundEvents.ITEM_PICKUP, 0.8f, 1.0f);
-            LOGGER.info("[SusInstantSwap] 生存交换: {}({}) <-> 手持快捷栏{}", slotIndex, hovered.getItem().getDisplayName().getString(), hotbar);
-        }
+        conn.send(packet);
+        player.playSound(SoundEvents.ITEM_PICKUP, 0.3f, 1.3f);
+
+        LOGGER.info("[SusInstantSwap] 选中(index={}) <-> 快捷栏(index={})", hoveredSlot, selectedSlotIndex);
     }
 
     // ── 创造模式交换 ──
 
     /**
      * 创造模式交换逻辑：
-     *   标签页物品 (container != player inventory) → handleCreativeModeItemAdd 拿一个到快捷栏
-     *   玩家背包槽位 (container == player inventory, index 9-44) → 双向交换
-     *   装备/副手 (index 5-8, 45) → 不交换
+     * 标签页物品 (container != player inventory) → handleCreativeModeItemAdd 拿一个到快捷栏
+     * 玩家背包槽位 (container == player inventory, index 9-44) → 双向交换
+     * 装备/副手 (index 5-8, 45) → 不交换
      * 创造物品栏中的玩家背包槽位被 SlotWrapper 包装，
      * 需要反射取出 wrapper 内部的真实 Slot 以获取正确的 index。
      */
@@ -278,7 +291,9 @@ public class InstantSwapClient {
         }
     }
 
-    /** 判断槽位是否属于玩家背包（container 引用 == player.inventory） */
+    /**
+     * 判断槽位是否属于玩家背包（container 引用 == player.inventory）
+     */
     private static boolean isPlayerInventorySlot(Slot slot, Minecraft mc) {
         return slot.container == mc.player.getInventory();
     }
@@ -286,7 +301,7 @@ public class InstantSwapClient {
     /**
      * 解包 SlotWrapper：如果 slot 内部包含另一个 Slot 字段，取出真实 Slot。
      * 非 SlotWrapper（即普通 Slot 实例）返回 null。
-     *
+     * <p>
      * 不缓存 Field：不同 slot 实例可能属于不同内部类。
      */
     private static Slot unwrapSlot(Slot slot) {
